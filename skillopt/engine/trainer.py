@@ -26,21 +26,45 @@ from skillopt.datasets.base import BatchSpec
 from skillopt.envs.base import EnvAdapter
 from skillopt.evaluation.gate import GateResult, evaluate_gate, select_gate_score
 from skillopt.gradient.aggregate import merge_patches
-from skillopt.optimizer.meta_skill import run_meta_skill
+from skillopt.model import (
+    chat_optimizer,
+    configure_azure_openai,
+    configure_claude_code_exec,
+    configure_codex_exec_from_config,
+    configure_copilot_chat,
+    configure_copilot_exec,
+    configure_cursor_exec,
+    configure_minimax_chat,
+    configure_openai_compatible,
+    configure_qwen_chat,
+    get_qwen_thinking_modes,
+    get_token_summary,
+    set_optimizer_backend,
+    set_optimizer_deployment,
+    set_reasoning_effort,
+    set_target_backend,
+    set_target_deployment,
+)
+from skillopt.model.common import default_model_for_backend, normalize_backend_name
+from skillopt.optimizer.appendix import (
+    _strip_all_appendix_fields,
+    append_to_appendix_field,
+    inject_empty_appendix_field,
+)
+from skillopt.optimizer.appendix import (
+    extract_appendix_notes as extract_appendix_notes_from_skill,
+)
 from skillopt.optimizer.clip import rank_and_select
 from skillopt.optimizer.lr_autonomous import decide_autonomous_learning_rate
+from skillopt.optimizer.meta_skill import run_meta_skill
 from skillopt.optimizer.rewrite import rewrite_skill_from_suggestions
 from skillopt.optimizer.scheduler import build_scheduler
 from skillopt.optimizer.skill import apply_patch_with_report
-from skillopt.optimizer.appendix import (
-    append_to_appendix_field,
-    extract_appendix_notes as extract_appendix_notes_from_skill,
-    inject_empty_appendix_field,
-    _strip_all_appendix_fields,
-)
 from skillopt.optimizer.skill_aware import (
     configure_skill_aware_reflection,
     consolidate_appendix_notes,
+)
+from skillopt.optimizer.skill_aware import (
     extract_appendix_notes as extract_appendix_notes_from_result,
 )
 from skillopt.optimizer.slow_update import (
@@ -58,28 +82,8 @@ from skillopt.optimizer.update_modes import (
     payload_label,
     short_item_summary,
 )
-from skillopt.model import (
-    chat_optimizer,
-    configure_azure_openai,
-    configure_claude_code_exec,
-    configure_codex_exec_from_config,
-    configure_copilot_chat,
-    configure_copilot_exec,
-    configure_cursor_exec,
-    configure_minimax_chat,
-    configure_qwen_chat,
-    get_qwen_thinking_modes,
-    get_token_summary,
-    reset_token_tracker,
-    set_reasoning_effort,
-    set_target_backend,
-    set_target_deployment,
-    set_optimizer_backend,
-    set_optimizer_deployment,
-)
-from skillopt.model.common import normalize_backend_name
 from skillopt.utils import compute_score, skill_hash
-
+from skillopt.utils.scoring import _extract_metric
 
 # ── Skill-aware reflection: appendix flush ───────────────────────────────────
 
@@ -336,6 +340,10 @@ _SECRET_KEYS = {
     "api_key",
     "openai_api_key",
 }
+# Credentials are stored under names like azure_openai_api_key,
+# target_qwen_chat_api_key or openai_compatible_api_key; these are the same
+# suffixes scripts/train.py treats as credentials in --cfg-options.
+_SECRET_SUFFIXES = ("api_key", "api-key", "token", "secret", "password")
 
 
 def _redact_value(val: str) -> str:
@@ -347,8 +355,13 @@ def _redact_value(val: str) -> str:
 def _redact_cfg(cfg: dict) -> dict:
     redacted = dict(cfg)
     for key in list(redacted):
-        if key.lower() in _SECRET_KEYS and redacted.get(key):
-            redacted[key] = _redact_value(str(redacted[key]))
+        name = str(key).lower()
+        value = redacted[key]
+        if (name in _SECRET_KEYS or name.endswith(_SECRET_SUFFIXES)) and value:
+            redacted[key] = _redact_value(str(value))
+        elif isinstance(value, dict):
+            # A section that flattening keeps as-is, e.g. --cfg-options gateway.api_key=...
+            redacted[key] = _redact_cfg(value)
     return redacted
 
 def _load_history(out_root: str) -> list[dict]:
@@ -547,13 +560,20 @@ def _compute_task_type_buckets(results: list[dict], task_types: list[str]) -> di
     for task in task_types + ["overall"]:
         buckets[task] = {"total": 0, "hard": 0, "soft": 0.0}
     for r in results:
-        tt = r.get("task_type", "other")
+        if r is None:
+            tt = "other"
+        else:
+            tt = (
+                r.get("task_type", "other")
+                if isinstance(r, dict)
+                else getattr(r, "task_type", "other")
+            ) or "other"
         for key in [tt, "overall"]:
             if key not in buckets:
                 buckets[key] = {"total": 0, "hard": 0, "soft": 0.0}
             buckets[key]["total"] += 1
-            buckets[key]["hard"] += float(r.get("hard", 0))
-            buckets[key]["soft"] += float(r.get("soft", 0.0))
+            buckets[key]["hard"] += _extract_metric(r, "hard")
+            buckets[key]["soft"] += _extract_metric(r, "soft")
     return buckets
 
 
@@ -775,8 +795,12 @@ class ReflACTTrainer:
                 cfg.get("target_azure_openai_managed_identity_client_id") or None
             ),
         )
-        set_optimizer_deployment(cfg["optimizer_model"])
-        set_target_deployment(cfg["target_model"])
+        set_optimizer_deployment(
+            cfg.get("optimizer_model") or default_model_for_backend(optimizer_backend)
+        )
+        set_target_deployment(
+            cfg.get("target_model") or default_model_for_backend(target_backend)
+        )
         configure_claude_code_exec(
             path=cfg.get("claude_code_exec_path", "claude"),
             profile=cfg.get("claude_code_exec_profile", ""),
@@ -826,19 +850,49 @@ class ReflACTTrainer:
             base_url=cfg.get("minimax_base_url") or None,
             api_key=cfg.get("minimax_api_key") or None,
             temperature=cfg.get("minimax_temperature"),
+            timeout_seconds=cfg.get("minimax_timeout_seconds"),
             max_tokens=cfg.get("minimax_max_tokens"),
             enable_thinking=cfg.get("minimax_enable_thinking"),
         )
         minimax_model_cfg = cfg.get("minimax_model")
         if minimax_model_cfg and cfg.get("target_backend") == "minimax_chat":
             set_target_deployment(str(minimax_model_cfg))
+        configure_openai_compatible(
+            base_url=cfg.get("openai_compatible_base_url") or None,
+            api_key=cfg.get("openai_compatible_api_key") or None,
+            model=cfg.get("openai_compatible_model") or None,
+            temperature=cfg.get("openai_compatible_temperature"),
+            timeout_seconds=cfg.get("openai_compatible_timeout_seconds"),
+            max_tokens=cfg.get("openai_compatible_max_tokens"),
+            optimizer_base_url=cfg.get("optimizer_openai_compatible_base_url") or None,
+            optimizer_api_key=cfg.get("optimizer_openai_compatible_api_key") or None,
+            optimizer_model=(
+                cfg.get("optimizer_model")
+                if cfg.get("optimizer_backend") == "openai_compatible"
+                else (cfg.get("optimizer_openai_compatible_model") or None)
+            ),
+            optimizer_temperature=cfg.get("optimizer_openai_compatible_temperature"),
+            optimizer_timeout_seconds=cfg.get("optimizer_openai_compatible_timeout_seconds"),
+            optimizer_max_tokens=cfg.get("optimizer_openai_compatible_max_tokens"),
+            target_base_url=cfg.get("target_openai_compatible_base_url") or None,
+            target_api_key=cfg.get("target_openai_compatible_api_key") or None,
+            target_model=(
+                cfg.get("target_model")
+                if cfg.get("target_backend") == "openai_compatible"
+                else (cfg.get("target_openai_compatible_model") or None)
+            ),
+
+            target_temperature=cfg.get("target_openai_compatible_temperature"),
+            target_timeout_seconds=cfg.get("target_openai_compatible_timeout_seconds"),
+            target_max_tokens=cfg.get("target_openai_compatible_max_tokens"),
+        )
         _configure_trace_to_optimizer_gates(target_backend, cfg)
         reasoning = cfg.get("reasoning_effort", "") or None
         set_reasoning_effort(reasoning)
         print(
             f"  [model config] backend={backend}  "
-            f"optimizer={cfg['optimizer_model']} ({optimizer_backend})  "
-            f"target={cfg['target_model']} ({target_backend})  "
+            f"optimizer={cfg.get('optimizer_model')} ({optimizer_backend})  "
+            f"target={cfg.get('target_model')} ({target_backend})  "
             f"reasoning={reasoning or 'off'}"
         )
 
@@ -963,8 +1017,10 @@ class ReflACTTrainer:
                     best_skill = f.read()
             else:
                 best_skill = current_skill
-            current_score = float(runtime_state.get("current_score", -1.0) or -1.0)
-            best_score = float(runtime_state.get("best_score", current_score) or current_score)
+            raw_curr = runtime_state.get("current_score")
+            current_score = float(raw_curr if raw_curr is not None else -1.0)
+            raw_best = runtime_state.get("best_score")
+            best_score = float(raw_best if raw_best is not None else current_score)
             best_step = runtime_state.get("best_step", last_step)
             current_origin = str(
                 runtime_state.get("current_origin")
@@ -1089,6 +1145,17 @@ class ReflACTTrainer:
             + ("gated (selection-set validation)"
                if slow_gate_with_selection
                else "force-accept (unconditional)")
+        )
+        # Slow-update / meta-skill inputs: cap the comparison trajectories so the
+        # prompt fits the optimizer's context, and re-ask on an unparsable answer.
+        # Defaults (0, 0) keep the previous behaviour.
+        longitudinal_traj_char_budget = int(cfg.get("longitudinal_traj_char_budget", 0) or 0)
+        longitudinal_parse_retries = int(cfg.get("longitudinal_parse_retries", 0) or 0)
+        print(
+            "  [longitudinal] traj_char_budget="
+            + (str(longitudinal_traj_char_budget) if longitudinal_traj_char_budget > 0
+               else "off (full trajectories)")
+            + f"  parse_retries={longitudinal_parse_retries}"
         )
         if current_score < 0:
             print(f"\n{'='*60}")
@@ -1771,6 +1838,18 @@ class ReflACTTrainer:
                             current_skill = replace_slow_update_field(
                                 current_skill, slow_saved["slow_update_content"],
                             )
+                            # Resuming exactly at this boundary: take the
+                            # injected skill's measured score from
+                            # slow_result.json (no rollout). runtime_state.json
+                            # normally holds the same value, but it is written
+                            # after slow_result.json (an interruption in between
+                            # leaves it stale), and a history-only resume only
+                            # has the pre-injection score.
+                            if (
+                                global_step == resume_from - 1
+                                and slow_saved.get("current_score") is not None
+                            ):
+                                current_score = float(slow_saved["current_score"])
                 elif epoch == 1:
                     # Epoch 1: inject empty placeholder
                     os.makedirs(slow_dir, exist_ok=True)
@@ -1890,6 +1969,8 @@ class ReflACTTrainer:
                         prev_rollout_dir=prev_rollout_dir,
                         curr_rollout_dir=curr_rollout_dir,
                         comparison_pairs=comparison_pairs,
+                        traj_char_budget=longitudinal_traj_char_budget,
+                        parse_retries=longitudinal_parse_retries,
                     )
                     slow_time = round(time.time() - t_slow, 1)
 
@@ -2011,10 +2092,56 @@ class ReflACTTrainer:
                             current_skill = replace_slow_update_field(
                                 current_skill, slow_content,
                             )
-                            # Update caches so downstream steps use the
-                            # slow-update-injected skill for hashing.
+                            # The injection is not gated, but later step gates
+                            # compare against current_score, so measure the
+                            # injected skill once on the selection set (or
+                            # reuse a real cache entry) instead of keeping the
+                            # pre-injection score. best_* stay untouched; the
+                            # final-skill validation after training handles
+                            # promotion.
                             slow_candidate_hash = skill_hash(current_skill)
-                            sel_cache[slow_candidate_hash] = (current_score, 0.0)
+                            if slow_candidate_hash in sel_cache:
+                                slow_sel_hard, slow_sel_soft = sel_cache[
+                                    slow_candidate_hash
+                                ]
+                                print(
+                                    f"    [slow update] selection cache hit: "
+                                    f"hard={slow_sel_hard:.4f}"
+                                )
+                            else:
+                                sel_env, sel_n = _build_eval_env(
+                                    split="valid_seen",
+                                    env_num=cfg["sel_env_num"],
+                                    seed=seed,
+                                )
+                                print(
+                                    f"    [slow update] re-measuring injected "
+                                    f"skill, selection items={sel_n}"
+                                )
+                                slow_eval_dir = os.path.join(
+                                    slow_dir, "selection_eval_injected",
+                                )
+                                slow_eval_results = adapter.rollout(
+                                    sel_env, current_skill, slow_eval_dir,
+                                )
+                                slow_sel_hard, slow_sel_soft = compute_score(
+                                    slow_eval_results
+                                )
+                                sel_cache[slow_candidate_hash] = (
+                                    slow_sel_hard, slow_sel_soft,
+                                )
+                            prev_current = current_score
+                            current_score = select_gate_score(
+                                slow_sel_hard, slow_sel_soft,
+                                gate_metric, gate_mixed_weight,
+                                skill_content=current_skill,
+                                use_semantic_density=use_semantic_density,
+                                semantic_density_weight=semantic_density_weight,
+                                leading_words=leading_words,
+                            )
+                            slow_result["selection_hard"] = slow_sel_hard
+                            slow_result["selection_soft"] = slow_sel_soft
+                            slow_result["current_score"] = current_score
 
                             slow_result["action"] = "force_accept"
                             current_origin = f"slow_update_epoch_{epoch:02d}"
@@ -2023,7 +2150,8 @@ class ReflACTTrainer:
                                 f"    [slow update] force-injected into "
                                 f"current only "
                                 f"({len(slow_content)} chars), "
-                                f"{slow_time}s"
+                                f"{slow_time}s; current score "
+                                f"{prev_current:.4f} -> {current_score:.4f}"
                             )
                     else:
                         slow_result = slow_result or {}
@@ -2140,6 +2268,8 @@ class ReflACTTrainer:
                         curr_skill=epoch_last_step_skill,
                         comparison_pairs=epoch_comparison_pairs or [],
                         prev_meta_skill_content=prev_meta_skill,
+                        traj_char_budget=longitudinal_traj_char_budget,
+                        parse_retries=longitudinal_parse_retries,
                     )
                     meta_skill_time = round(time.time() - t_meta_skill, 1)
 
@@ -2192,10 +2322,14 @@ class ReflACTTrainer:
             # When final == best, reuse the existing val score (no rollout).
             try:
                 if skill_hash(current_skill) == skill_hash(best_skill):
-                    final_selection_hard, final_selection_soft = best_score, None
+                    # Reuse the cached (hard, soft) selection scores; best_score is
+                    # the gate-metric score. Fall back to it only when uncached.
+                    final_selection_hard, final_selection_soft = sel_cache.get(
+                        skill_hash(best_skill), (best_score, None),
+                    )
                     print(
                         "\n  [final skill == best skill] "
-                        f"final_selection_hard={best_score:.4f} (reused)"
+                        f"final_selection_hard={final_selection_hard:.4f} (reused)"
                     )
                 else:
                     fval_env, fval_n = _build_eval_env(
@@ -2206,6 +2340,7 @@ class ReflACTTrainer:
                     fval_dir = os.path.join(out_root, "final_selection_eval")
                     fval_results = adapter.rollout(fval_env, current_skill, fval_dir)
                     final_selection_hard, final_selection_soft = compute_score(fval_results)
+                    sel_cache[skill_hash(current_skill)] = (final_selection_hard, final_selection_soft)
                     final_gate_score = select_gate_score(
                         final_selection_hard, final_selection_soft,
                         gate_metric, gate_mixed_weight,
@@ -2383,7 +2518,7 @@ class ReflACTTrainer:
 
             # Comparison
             delta_hard = (test_hard or 0) - (baseline_test_hard or 0)
-            print(f"\n  === Improvement vs baseline (init S_0) ===")
+            print("\n  === Improvement vs baseline (init S_0) ===")
             print(
                 f"    [2] best-on-val hard: {baseline_test_hard:.4f} -> {test_hard:.4f}  "
                 f"(delta={delta_hard:+.4f})"
@@ -2424,7 +2559,9 @@ class ReflACTTrainer:
             "baseline_selection_hard": sel_cache.get(
                 skill_hash(skill_init), (None, None),
             )[0],
-            "best_selection_hard": best_score,
+            "best_selection_hard": sel_cache.get(
+                skill_hash(best_skill), (best_score, None),
+            )[0],
             "final_selection_hard": final_selection_hard,
             "final_selection_soft": final_selection_soft,
             "best_step": best_step,

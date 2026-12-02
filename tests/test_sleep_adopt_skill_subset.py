@@ -23,6 +23,7 @@ from skillopt_sleep.staging import (
     has_pending_staged_managed,
     latest_staging,
     pending_staged_skills,
+    staged_project_root,
     staged_skills,
     write_staging,
 )
@@ -33,14 +34,22 @@ def _sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _canonical(path):
+    return os.path.realpath(os.path.abspath(path))
+
+
+def _same_path(left, right):
+    return os.path.normcase(_canonical(left)) == os.path.normcase(_canonical(right))
+
+
 def _read(path):
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8", newline="") as f:
         return f.read()
 
 
 def _write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(text)
 
 
@@ -55,7 +64,9 @@ class TwoSkillNight:
         beta_body="# beta v1\n",
     ):
         self.tmp = tmp
-        self.live_root = os.path.join(tmp, "live")
+        # Keep the project's lexical spelling so status/latest receipts remain
+        # user-facing, but pin live targets to one canonical filesystem identity.
+        self.live_root = os.path.join(_canonical(tmp), "live")
         self.alpha_live = os.path.join(self.live_root, "alpha", "SKILL.md")
         self.beta_live = os.path.join(self.live_root, "beta", "SKILL.md")
         for path, body in (
@@ -90,6 +101,7 @@ class TestAdoptionIsConfinedToTheStagedRoots(unittest.TestCase):
     """
 
     def _retarget(self, staging, skill_name, new_live):
+        new_live = _canonical(new_live)
         manifest_path = os.path.join(staging, "manifest.json")
         with open(manifest_path, encoding="utf-8") as handle:
             manifest = json.load(handle)
@@ -150,6 +162,270 @@ class TestAdoptionIsConfinedToTheStagedRoots(unittest.TestCase):
             adopt_skills(night.staging, ["alpha", "beta"])
             with open(night.alpha_live, encoding="utf-8") as handle:
                 self.assertEqual(handle.read(), "# alpha v2\n")
+
+
+class TestLegacyAdoptionIsConfinedToTheStagedRoots(unittest.TestCase):
+    """Refuse legacy SKILL.md/CLAUDE.md targets that escape staged roots.
+
+    Legacy adoption (``adopt``) must confine live skill targets to the recorded
+    skills roots and live memory targets (``CLAUDE.md``) to the recorded project
+    root. A tampered or malicious manifest must never redirect writes outside
+    these roots or create directories outside them.
+    """
+
+    def _legacy_night(self, tmp):
+        live_root = os.path.join(_canonical(tmp), "live")
+        skill = os.path.join(live_root, "skill", "SKILL.md")
+        memory = os.path.join(live_root, "CLAUDE.md")
+        _write(skill, "# skill v1\n")
+        _write(memory, "# memory v1\n")
+        staging = write_staging(
+            tmp,
+            report=SleepReport(night=1, project=tmp, accepted=True),
+            proposed_skill="# skill v2\n",
+            proposed_memory="# memory v2\n",
+            live_skill_path=skill,
+            live_memory_path=memory,
+            report_md="# report\n",
+        )
+        return staging, skill, memory
+
+    def _retarget(self, staging, target_label, new_live):
+        new_live = _canonical(new_live)
+        manifest_path = os.path.join(staging, "manifest.json")
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        row = manifest["legacy"][target_label]
+        row["live_path"] = new_live
+        row["live_realpath"] = new_live
+        if os.path.exists(new_live):
+            with open(new_live, "rb") as h:
+                row["live_sha256"] = hashlib.sha256(h.read()).hexdigest()
+        else:
+            row["live_sha256"] = ""
+        if target_label == "skill":
+            manifest["live_skill_path"] = new_live
+        else:
+            manifest["live_memory_path"] = new_live
+        with open(manifest_path, "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle)
+
+    def test_legacy_skill_retargeted_onto_an_outside_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging, skill, memory = self._legacy_night(tmp)
+            outside = os.path.join(tmp, "outside", "victim", "SKILL.md")
+            os.makedirs(os.path.dirname(outside), exist_ok=True)
+            _write(outside, "# victim\n")
+            self._retarget(staging, "skill", outside)
+            with self.assertRaises(StagingError) as ctx:
+                adopt(staging)
+            self.assertIn("outside the skills roots", str(ctx.exception))
+            # Fails closed: the victim file is untouched.
+            with open(outside, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "# victim\n")
+
+    def test_legacy_skill_retargeted_to_create_a_new_outside_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging, skill, memory = self._legacy_night(tmp)
+            outside_dir = os.path.join(tmp, "outside", "victim")
+            outside = os.path.join(outside_dir, "SKILL.md")
+            self._retarget(staging, "skill", outside)
+            with self.assertRaises(StagingError):
+                adopt(staging)
+            self.assertFalse(os.path.exists(outside))
+
+    def test_legacy_memory_retargeted_onto_an_outside_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging, skill, memory = self._legacy_night(tmp)
+            outside_root = tempfile.mkdtemp()
+            try:
+                outside = os.path.join(outside_root, "CLAUDE.md")
+                _write(outside, "# victim memory\n")
+                self._retarget(staging, "memory", outside)
+                with self.assertRaises(StagingError) as ctx:
+                    adopt(staging)
+                self.assertIn("outside the project root", str(ctx.exception))
+                with open(outside, encoding="utf-8") as handle:
+                    self.assertEqual(handle.read(), "# victim memory\n")
+            finally:
+                import shutil
+                shutil.rmtree(outside_root, ignore_errors=True)
+
+    def test_legacy_memory_retargeted_to_create_a_new_outside_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging, skill, memory = self._legacy_night(tmp)
+            outside_root = tempfile.mkdtemp()
+            try:
+                outside = os.path.join(outside_root, "nested", "CLAUDE.md")
+                self._retarget(staging, "memory", outside)
+                with self.assertRaises(StagingError):
+                    adopt(staging)
+                self.assertFalse(os.path.exists(outside))
+            finally:
+                import shutil
+                shutil.rmtree(outside_root, ignore_errors=True)
+
+    def test_legacy_manifest_without_recorded_skill_roots_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging, skill, memory = self._legacy_night(tmp)
+            manifest_path = os.path.join(staging, "manifest.json")
+            with open(manifest_path, encoding="utf-8") as handle:
+                manifest = json.load(handle)
+            del manifest["skill_roots"]
+            with open(manifest_path, "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle)
+            with self.assertRaises(StagingError) as ctx:
+                adopt(staging)
+            self.assertIn("skill_roots", str(ctx.exception))
+
+    def test_legacy_manifest_without_recorded_project_root_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging, skill, memory = self._legacy_night(tmp)
+            manifest_path = os.path.join(staging, "manifest.json")
+            with open(manifest_path, encoding="utf-8") as handle:
+                manifest = json.load(handle)
+            del manifest["project_root"]
+            with open(manifest_path, "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle)
+            with self.assertRaises(StagingError) as ctx:
+                adopt(staging)
+            self.assertIn("project_root", str(ctx.exception))
+
+    def test_staged_project_root_reads_and_validates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging, skill, memory = self._legacy_night(tmp)
+            self.assertEqual(staged_project_root(staging), os.path.abspath(tmp))
+
+    def test_ordinary_legacy_adoption_still_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging, skill, memory = self._legacy_night(tmp)
+            updated = adopt(staging)
+            self.assertEqual(updated, [skill, memory])
+            self.assertEqual(_read(skill), "# skill v2\n")
+            self.assertEqual(_read(memory), "# memory v2\n")
+
+    def test_legacy_adoption_accepts_explicit_target_outside_native_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live_root = os.path.join(_canonical(tmp), "live")
+            skill = os.path.join(live_root, "outside", "SKILL.md")
+            memory = os.path.join(live_root, "CLAUDE.md")
+            os.makedirs(os.path.dirname(skill), exist_ok=True)
+            _write(skill, "# skill v1\n")
+            _write(memory, "# memory v1\n")
+
+            # Explicit target_skill_path outside the passed native skill_roots
+            native_root = os.path.join(live_root, "native")
+
+            staging = write_staging(
+                tmp,
+                report=SleepReport(night=1, project=tmp, accepted=True),
+                proposed_skill="# skill v2\n",
+                proposed_memory="# memory v2\n",
+                live_skill_path=skill,
+                live_memory_path=memory,
+                report_md="# report\n",
+                skill_roots=[native_root],
+            )
+
+            # Adopt should succeed because the explicitly configured target is added
+            # to the authoritative destination policy in write_staging.
+            updated = adopt(staging)
+            self.assertEqual(updated, [skill, memory])
+
+    def test_tampered_manifest_roots_cannot_escape_caller_destinations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging, skill, memory = self._legacy_night(tmp)
+            outside_root = tempfile.mkdtemp()
+            try:
+                outside_victim = os.path.join(outside_root, "victim", "SKILL.md")
+                os.makedirs(os.path.dirname(outside_victim), exist_ok=True)
+                _write(outside_victim, "# victim untouched\n")
+
+                # Attacker rewrites BOTH live_path AND manifest["skill_roots"] to point to outside_root
+                manifest_path = os.path.join(staging, "manifest.json")
+                with open(manifest_path, encoding="utf-8") as handle:
+                    manifest = json.load(handle)
+                manifest["legacy"]["skill"]["live_path"] = outside_victim
+                manifest["legacy"]["skill"]["live_realpath"] = outside_victim
+                manifest["legacy"]["skill"]["live_sha256"] = hashlib.sha256(b"# victim untouched\n").hexdigest()
+                manifest["live_skill_path"] = outside_victim
+                manifest["skill_roots"] = [outside_root]
+                with open(manifest_path, "w", encoding="utf-8") as handle:
+                    json.dump(manifest, handle)
+
+                # Caller enforces destinations based on project and native roots
+                caller_skill_roots = [os.path.join(tmp, "live", "skill")]
+                with self.assertRaises(StagingError) as ctx:
+                    adopt(staging, project_root=tmp, skill_roots=caller_skill_roots)
+                self.assertIn("outside the allowed skill roots", str(ctx.exception))
+                self.assertEqual(_read(outside_victim), "# victim untouched\n")
+            finally:
+                import shutil
+                shutil.rmtree(outside_root, ignore_errors=True)
+
+    def test_tampered_manifest_project_root_cannot_escape_caller_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging, skill, memory = self._legacy_night(tmp)
+            outside_root = tempfile.mkdtemp()
+            try:
+                outside_memory = os.path.join(outside_root, "CLAUDE.md")
+                _write(outside_memory, "# victim memory untouched\n")
+
+                # Attacker rewrites BOTH live_memory_path AND manifest["project_root"]
+                manifest_path = os.path.join(staging, "manifest.json")
+                with open(manifest_path, encoding="utf-8") as handle:
+                    manifest = json.load(handle)
+                manifest["legacy"]["memory"]["live_path"] = outside_memory
+                manifest["legacy"]["memory"]["live_realpath"] = outside_memory
+                manifest["legacy"]["memory"]["live_sha256"] = hashlib.sha256(b"# victim memory untouched\n").hexdigest()
+                manifest["live_memory_path"] = outside_memory
+                manifest["project_root"] = outside_root
+                with open(manifest_path, "w", encoding="utf-8") as handle:
+                    json.dump(manifest, handle)
+
+                # Caller enforces project root
+                with self.assertRaises(StagingError) as ctx:
+                    adopt(staging, project_root=tmp)
+                self.assertTrue(
+                    "outside the project root" in str(ctx.exception)
+                    or "does not match the caller project root" in str(ctx.exception)
+                )
+                self.assertEqual(_read(outside_memory), "# victim memory untouched\n")
+            finally:
+                import shutil
+                shutil.rmtree(outside_root, ignore_errors=True)
+
+    def test_legacy_adoption_accepts_caller_explicit_target_outside_native_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live_root = os.path.join(_canonical(tmp), "live")
+            skill = os.path.join(live_root, "outside", "SKILL.md")
+            memory = os.path.join(live_root, "CLAUDE.md")
+            os.makedirs(os.path.dirname(skill), exist_ok=True)
+            _write(skill, "# skill v1\n")
+            _write(memory, "# memory v1\n")
+
+            native_root = os.path.join(live_root, "native")
+            staging = write_staging(
+                tmp,
+                report=SleepReport(night=1, project=tmp, accepted=True),
+                proposed_skill="# skill v2\n",
+                proposed_memory="# memory v2\n",
+                live_skill_path=skill,
+                live_memory_path=memory,
+                report_md="# report\n",
+                skill_roots=[native_root],
+            )
+
+            # Caller explicitly configures target_skill_path
+            updated = adopt(
+                staging,
+                project_root=tmp,
+                skill_roots=[native_root],
+                target_skill_path=skill,
+            )
+            self.assertEqual(updated, [skill, memory])
+            self.assertEqual(_read(skill), "# skill v2\n")
+            self.assertEqual(_read(memory), "# memory v2\n")
 
 
 class TestStagedSkills(unittest.TestCase):
@@ -324,6 +600,8 @@ class TestAdoptSkillSubset(unittest.TestCase):
             self.assertEqual(_read(night.alpha_live), "# alpha v1\n")
 
     def test_adoption_preserves_existing_live_file_mode(self):
+        if os.name == "nt":
+            self.skipTest("Windows does not provide POSIX file-mode semantics")
         with tempfile.TemporaryDirectory() as tmp:
             night = TwoSkillNight(tmp)
             os.chmod(night.alpha_live, 0o640)
@@ -338,7 +616,7 @@ class TestAdoptSkillSubset(unittest.TestCase):
             real_write = staging_mod._write_atomic
 
             def boom(path, text, *, create_parents=True):
-                if path == night.beta_live:
+                if _same_path(path, night.beta_live):
                     raise OSError("disk full")
                 return real_write(path, text, create_parents=create_parents)
 
@@ -359,7 +637,7 @@ class TestAdoptSkillSubset(unittest.TestCase):
 
             def commit_then_fail(path, text, *, create_parents=True):
                 result = real_write(path, text, create_parents=create_parents)
-                if path == night.beta_live:
+                if _same_path(path, night.beta_live):
                     raise OSError("late close failure")
                 return result
 
@@ -385,7 +663,7 @@ class TestAdoptSkillSubset(unittest.TestCase):
             real_write = staging_mod._write_atomic
 
             def boom(path, text, *, create_parents=True):
-                if path == night.beta_live:
+                if _same_path(path, night.beta_live):
                     raise OSError("disk full")
                 return real_write(path, text, create_parents=create_parents)
 
@@ -543,6 +821,8 @@ class TestAdoptSkillSubset(unittest.TestCase):
             self.assertEqual(_read(backup_path), backup_before)
 
     def test_rollback_restores_original_mode_as_well_as_bytes(self):
+        if os.name == "nt":
+            self.skipTest("Windows does not provide POSIX file-mode semantics")
         from skillopt_sleep import staging as staging_mod
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -551,7 +831,7 @@ class TestAdoptSkillSubset(unittest.TestCase):
             real_write = staging_mod._write_atomic
 
             def boom(path, text, *, create_parents=True):
-                if path == night.beta_live:
+                if _same_path(path, night.beta_live):
                     raise OSError("disk full")
                 return real_write(path, text, create_parents=create_parents)
 
@@ -574,7 +854,7 @@ class TestAdoptSkillSubset(unittest.TestCase):
             )
 
             def boom(path, data, *, mode=None):
-                if path == beta_backup:
+                if _same_path(path, beta_backup):
                     raise OSError("backup device full")
                 return real_write_new(path, data, mode=mode)
 
@@ -985,6 +1265,49 @@ class TestAdoptSkillCli(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertEqual(_read(live), "# live v2\n")
             self.assertEqual(_read(memory), "# mem v2\n")
+
+    def test_cmd_adopt_refuses_tampered_manifest_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = os.path.join(tmp, "live", "SKILL.md")
+            memory = os.path.join(tmp, "live", "CLAUDE.md")
+            _write(live, "# live v1\n")
+            _write(memory, "# mem v1\n")
+            staging = write_staging(
+                tmp, report=SleepReport(night=1, project=tmp, accepted=True),
+                proposed_skill="# live v2\n", proposed_memory="# mem v2\n",
+                live_skill_path=live, live_memory_path=memory,
+                report_md="# report\n",
+            )
+            outside_root = tempfile.mkdtemp()
+            try:
+                outside_victim = os.path.join(outside_root, "victim", "SKILL.md")
+                os.makedirs(os.path.dirname(outside_victim), exist_ok=True)
+                _write(outside_victim, "# victim original\n")
+
+                manifest_path = os.path.join(staging, "manifest.json")
+                with open(manifest_path, encoding="utf-8") as handle:
+                    manifest = json.load(handle)
+                manifest["legacy"]["skill"]["live_path"] = outside_victim
+                manifest["legacy"]["skill"]["live_realpath"] = outside_victim
+                manifest["legacy"]["skill"]["live_sha256"] = hashlib.sha256(b"# victim original\n").hexdigest()
+                manifest["live_skill_path"] = outside_victim
+                manifest["skill_roots"] = [outside_root]
+                with open(manifest_path, "w", encoding="utf-8") as handle:
+                    json.dump(manifest, handle)
+
+                claude_home = os.path.join(tmp, ".claude")
+                os.makedirs(claude_home, exist_ok=True)
+                rc, out = self._cli([
+                    "adopt", "--project", tmp, "--claude-home", claude_home, "--legacy", "--json",
+                ])
+                self.assertEqual(rc, 2, out)
+                payload = json.loads(out)
+                self.assertEqual(payload["error"], "adoption_refused")
+                self.assertIn("outside the allowed skill roots", payload["message"])
+                self.assertEqual(_read(outside_victim), "# victim original\n")
+            finally:
+                import shutil
+                shutil.rmtree(outside_root, ignore_errors=True)
 
     def test_mixed_night_legacy_and_per_skill_adoptions_are_independent(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1561,7 +1884,7 @@ class TestAdoptHardeningPinsAndLayout(unittest.TestCase):
             real_write = staging_mod._write_atomic
 
             def pause_first_live_write(path, text, *, create_parents=True):
-                if path == night.alpha_live and not entered.is_set():
+                if _same_path(path, night.alpha_live) and not entered.is_set():
                     entered.set()
                     if not release.wait(5):
                         raise RuntimeError("test timed out waiting for release")
@@ -1593,7 +1916,7 @@ class TestAdoptHardeningPinsAndLayout(unittest.TestCase):
         from skillopt_sleep import staging as staging_mod
 
         with tempfile.TemporaryDirectory() as tmp:
-            live = os.path.join(tmp, "live", "alpha", "SKILL.md")
+            live = os.path.join(_canonical(tmp), "live", "alpha", "SKILL.md")
             _write(live, "# alpha v1\n")
 
             def stage(proposal):
@@ -1616,7 +1939,7 @@ class TestAdoptHardeningPinsAndLayout(unittest.TestCase):
             real_write = staging_mod._write_atomic
 
             def pause_first_live_write(path, text, *, create_parents=True):
-                if path == live and not entered.is_set():
+                if _same_path(path, live) and not entered.is_set():
                     entered.set()
                     if not release.wait(5):
                         raise RuntimeError("test timed out waiting for release")
@@ -1712,8 +2035,9 @@ class TestAdoptHardeningPinsAndLayout(unittest.TestCase):
 
 class TestDurableAdoptionTransaction(unittest.TestCase):
     def _legacy_night(self, tmp):
-        skill = os.path.join(tmp, "live", "skill", "SKILL.md")
-        memory = os.path.join(tmp, "live", "CLAUDE.md")
+        live_root = os.path.join(_canonical(tmp), "live")
+        skill = os.path.join(live_root, "skill", "SKILL.md")
+        memory = os.path.join(live_root, "CLAUDE.md")
         _write(skill, "# skill v1\n")
         _write(memory, "# memory v1\n")
         staging = write_staging(
@@ -1737,7 +2061,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
             real_write_new = staging_mod._write_new_bytes
 
             def observe_backup(path, data, *, mode=None):
-                if path == wal_path:
+                if _same_path(path, wal_path):
                     return real_write_new(path, data, mode=mode)
                 with open(wal_path, encoding="utf-8") as handle:
                     wal = json.load(handle)
@@ -1762,7 +2086,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
 
             def commit_then_fail(path, text, *, create_parents=True):
                 result = real_write(path, text, create_parents=create_parents)
-                if path == night.alpha_live:
+                if _same_path(path, night.alpha_live):
                     raise OSError("simulated process interruption")
                 return result
 
@@ -1798,7 +2122,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
 
             def commit_then_fail(path, text, *, create_parents=True):
                 result = real_write(path, text, create_parents=create_parents)
-                if path == night.alpha_live:
+                if _same_path(path, night.alpha_live):
                     raise OSError("simulated interruption")
                 return result
 
@@ -1827,7 +2151,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
         from skillopt_sleep import staging as staging_mod
 
         with tempfile.TemporaryDirectory() as tmp:
-            live = os.path.join(tmp, "live", "alpha", "SKILL.md")
+            live = os.path.join(_canonical(tmp), "live", "alpha", "SKILL.md")
             _write(live, "# alpha v1\n")
             previous_cwd = os.getcwd()
             try:
@@ -1849,7 +2173,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
 
                 def commit_then_fail(path, text, *, create_parents=True):
                     result = real_write(path, text, create_parents=create_parents)
-                    if path == live:
+                    if _same_path(path, live):
                         raise OSError("simulated interruption")
                     return result
 
@@ -1881,7 +2205,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
 
             def commit_then_fail(path, text, *, create_parents=True):
                 result = real_write(path, text, create_parents=create_parents)
-                if path == night.alpha_live:
+                if _same_path(path, night.alpha_live):
                     raise OSError("simulated interruption")
                 return result
 
@@ -1917,7 +2241,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
             real_write = staging_mod._write_atomic
 
             def fail_beta_after_human_edit(path, text, *, create_parents=True):
-                if path == night.beta_live:
+                if _same_path(path, night.beta_live):
                     _write(night.alpha_live, "# concurrent human edit\n")
                     raise OSError("beta disk failure")
                 return real_write(path, text, create_parents=create_parents)
@@ -1947,7 +2271,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
             real_write = staging_mod._write_atomic
 
             def edit_live_before_receipt(path, text, *, create_parents=True):
-                if path == receipt_path:
+                if _same_path(path, receipt_path):
                     _write(night.alpha_live, "# concurrent human edit\n")
                 return real_write(path, text, create_parents=create_parents)
 
@@ -2060,7 +2384,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
 
     def test_legacy_missing_targets_can_share_one_new_parent(self):
         with tempfile.TemporaryDirectory() as tmp:
-            live_root = os.path.join(tmp, "new-live")
+            live_root = os.path.join(_canonical(tmp), "new-live")
             skill = os.path.join(live_root, "SKILL.md")
             memory = os.path.join(live_root, "CLAUDE.md")
             staging = write_staging(
@@ -2080,7 +2404,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
         from skillopt_sleep import staging as staging_mod
 
         with tempfile.TemporaryDirectory() as tmp:
-            live_root = os.path.join(tmp, "new", "nested", "live")
+            live_root = os.path.join(_canonical(tmp), "new", "nested", "live")
             skill = os.path.join(live_root, "SKILL.md")
             memory = os.path.join(live_root, "CLAUDE.md")
             staging = write_staging(
@@ -2096,7 +2420,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
             real_write = staging_mod._write_atomic
 
             def fail_receipt(path, text, *, create_parents=True):
-                if path == receipt:
+                if _same_path(path, receipt):
                     raise OSError("receipt device full")
                 return real_write(path, text, create_parents=create_parents)
 
@@ -2113,7 +2437,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
         from skillopt_sleep import staging as staging_mod
 
         with tempfile.TemporaryDirectory() as tmp:
-            live_root = os.path.join(tmp, "new-live")
+            live_root = os.path.join(_canonical(tmp), "new-live")
             skill = os.path.join(live_root, "SKILL.md")
             memory = os.path.join(live_root, "CLAUDE.md")
             staging = write_staging(
@@ -2130,7 +2454,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
             real_write = staging_mod._write_atomic
 
             def fail_receipt(path, text, *, create_parents=True):
-                if path == receipt:
+                if _same_path(path, receipt):
                     raise OSError("receipt device full")
                 return real_write(path, text, create_parents=create_parents)
 
@@ -2158,7 +2482,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
         from skillopt_sleep import staging as staging_mod
 
         with tempfile.TemporaryDirectory() as tmp:
-            live_root = os.path.join(tmp, "restart", "live")
+            live_root = os.path.join(_canonical(tmp), "restart", "live")
             skill = os.path.join(live_root, "SKILL.md")
             memory = os.path.join(live_root, "CLAUDE.md")
             staging = write_staging(
@@ -2174,7 +2498,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
             real_write = staging_mod._write_atomic
 
             def fail_receipt(path, text, *, create_parents=True):
-                if path == receipt:
+                if _same_path(path, receipt):
                     raise OSError("simulated interruption")
                 return real_write(path, text, create_parents=create_parents)
 
@@ -2231,7 +2555,7 @@ class TestDurableAdoptionTransaction(unittest.TestCase):
             real_write = staging_mod._write_atomic
 
             def fail_memory(path, text, *, create_parents=True):
-                if path == memory:
+                if _same_path(path, memory):
                     raise OSError("memory disk failure")
                 return real_write(path, text, create_parents=create_parents)
 

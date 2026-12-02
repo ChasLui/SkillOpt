@@ -130,7 +130,7 @@ def get_adapter(cfg: dict):
 _BOOL = lambda x: x.lower() in ("true", "1", "yes")  # noqa: E731
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="SkillOpt: Executive Strategy for Self-Evolving Agent Skills",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -144,7 +144,7 @@ def parse_args() -> argparse.Namespace:
     # Legacy flat CLI overrides (still work, prefer --cfg-options for new usage)
     p.add_argument("--env", type=str)
     p.add_argument("--backend", type=str,
-                   choices=["azure_openai", "codex", "codex_exec", "claude", "claude_chat", "claude_code_exec", "cursor", "cursor_exec", "copilot", "copilot_chat", "copilot_exec", "qwen", "qwen_chat", "minimax", "minimax_chat"])
+                   choices=["azure_openai", "codex", "codex_exec", "claude", "claude_chat", "claude_code_exec", "cursor", "cursor_exec", "copilot", "copilot_chat", "copilot_exec", "qwen", "qwen_chat", "minimax", "minimax_chat", "openai_compatible"])
     p.add_argument("--optimizer_model", type=str)
     p.add_argument("--target_model", type=str)
     p.add_argument("--optimizer_backend", type=str)
@@ -200,8 +200,27 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--minimax_api_key", type=str)
     p.add_argument("--minimax_model", type=str)
     p.add_argument("--minimax_temperature", type=float)
+    p.add_argument("--minimax_timeout_seconds", type=float)
     p.add_argument("--minimax_max_tokens", type=int)
     p.add_argument("--minimax_enable_thinking", type=_BOOL)
+    p.add_argument("--openai_compatible_base_url", type=str)
+    p.add_argument("--openai_compatible_api_key", type=str)
+    p.add_argument("--openai_compatible_model", type=str)
+    p.add_argument("--openai_compatible_temperature", type=float)
+    p.add_argument("--openai_compatible_timeout_seconds", type=float)
+    p.add_argument("--openai_compatible_max_tokens", type=int)
+    p.add_argument("--optimizer_openai_compatible_base_url", type=str)
+    p.add_argument("--optimizer_openai_compatible_api_key", type=str)
+    p.add_argument("--optimizer_openai_compatible_model", type=str)
+    p.add_argument("--optimizer_openai_compatible_temperature", type=float)
+    p.add_argument("--optimizer_openai_compatible_timeout_seconds", type=float)
+    p.add_argument("--optimizer_openai_compatible_max_tokens", type=int)
+    p.add_argument("--target_openai_compatible_base_url", type=str)
+    p.add_argument("--target_openai_compatible_api_key", type=str)
+    p.add_argument("--target_openai_compatible_model", type=str)
+    p.add_argument("--target_openai_compatible_temperature", type=float)
+    p.add_argument("--target_openai_compatible_timeout_seconds", type=float)
+    p.add_argument("--target_openai_compatible_max_tokens", type=int)
     p.add_argument("--codex_exec_path", type=str)
     p.add_argument("--codex_exec_sandbox", type=str)
     p.add_argument("--codex_exec_profile", type=str)
@@ -252,6 +271,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--test_env_num", type=int)
     p.add_argument("--eval_test", type=_BOOL)
     p.add_argument("--use_gate", type=_BOOL)
+    p.add_argument("--gate_metric", type=str.lower, choices=["hard", "soft", "mixed"])
+    p.add_argument("--gate_mixed_weight", type=float)
+    p.add_argument("--use_semantic_density", type=_BOOL)
+    p.add_argument("--semantic_density_weight", type=float)
     p.add_argument("--max_steps", type=int)
     p.add_argument("--max_api_workers", type=int)
     p.add_argument("--analyst_workers", type=int)
@@ -269,8 +292,11 @@ def parse_args() -> argparse.Namespace:
                    ])
     p.add_argument("--use_slow_update", type=_BOOL)
     p.add_argument("--slow_update_samples", type=int)
+    p.add_argument("--slow_update_gate_with_selection", type=_BOOL)
     p.add_argument("--longitudinal_pair_policy", type=str,
                    choices=["mixed", "changed", "unchanged"])
+    p.add_argument("--longitudinal_traj_char_budget", type=int)
+    p.add_argument("--longitudinal_parse_retries", type=int)
     p.add_argument("--use_meta_skill", type=_BOOL)
     p.add_argument("--use_skill_aware_reflection", type=_BOOL)
     p.add_argument("--skill_aware_appendix_source", type=str,
@@ -297,7 +323,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--out_root", type=str)
     p.add_argument("--mode", type=str)
 
-    return p.parse_args()
+    return p.parse_args(args)
 
 
 # ── Retired CLI options ──────────────────────────────────────────────────────
@@ -424,8 +450,27 @@ _LEGACY_TO_STRUCTURED: dict[str, str] = {
     "minimax_api_key": "model.minimax_api_key",
     "minimax_model": "model.minimax_model",
     "minimax_temperature": "model.minimax_temperature",
+    "minimax_timeout_seconds": "model.minimax_timeout_seconds",
     "minimax_max_tokens": "model.minimax_max_tokens",
     "minimax_enable_thinking": "model.minimax_enable_thinking",
+    "openai_compatible_base_url": "model.openai_compatible_base_url",
+    "openai_compatible_api_key": "model.openai_compatible_api_key",
+    "openai_compatible_model": "model.openai_compatible_model",
+    "openai_compatible_temperature": "model.openai_compatible_temperature",
+    "openai_compatible_timeout_seconds": "model.openai_compatible_timeout_seconds",
+    "openai_compatible_max_tokens": "model.openai_compatible_max_tokens",
+    "optimizer_openai_compatible_base_url": "model.optimizer_openai_compatible_base_url",
+    "optimizer_openai_compatible_api_key": "model.optimizer_openai_compatible_api_key",
+    "optimizer_openai_compatible_model": "model.optimizer_openai_compatible_model",
+    "optimizer_openai_compatible_temperature": "model.optimizer_openai_compatible_temperature",
+    "optimizer_openai_compatible_timeout_seconds": "model.optimizer_openai_compatible_timeout_seconds",
+    "optimizer_openai_compatible_max_tokens": "model.optimizer_openai_compatible_max_tokens",
+    "target_openai_compatible_base_url": "model.target_openai_compatible_base_url",
+    "target_openai_compatible_api_key": "model.target_openai_compatible_api_key",
+    "target_openai_compatible_model": "model.target_openai_compatible_model",
+    "target_openai_compatible_temperature": "model.target_openai_compatible_temperature",
+    "target_openai_compatible_timeout_seconds": "model.target_openai_compatible_timeout_seconds",
+    "target_openai_compatible_max_tokens": "model.target_openai_compatible_max_tokens",
     "codex_exec_path": "model.codex_exec_path",
     "codex_exec_sandbox": "model.codex_exec_sandbox",
     "codex_exec_profile": "model.codex_exec_profile",
@@ -466,12 +511,19 @@ _LEGACY_TO_STRUCTURED: dict[str, str] = {
     "skill_update_mode": "optimizer.skill_update_mode",
     "use_slow_update": "optimizer.use_slow_update",
     "slow_update_samples": "optimizer.slow_update_samples",
+    "slow_update_gate_with_selection": "optimizer.slow_update_gate_with_selection",
     "longitudinal_pair_policy": "optimizer.longitudinal_pair_policy",
+    "longitudinal_traj_char_budget": "optimizer.longitudinal_traj_char_budget",
+    "longitudinal_parse_retries": "optimizer.longitudinal_parse_retries",
     "use_meta_skill": "optimizer.use_meta_skill",
     "use_skill_aware_reflection": "optimizer.use_skill_aware_reflection",
     "skill_aware_appendix_source": "optimizer.skill_aware_appendix_source",
     "skill_aware_consolidate_threshold": "optimizer.skill_aware_consolidate_threshold",
     "use_gate": "evaluation.use_gate",
+    "gate_metric": "evaluation.gate_metric",
+    "gate_mixed_weight": "evaluation.gate_mixed_weight",
+    "use_semantic_density": "evaluation.use_semantic_density",
+    "semantic_density_weight": "evaluation.semantic_density_weight",
     "sel_env_num": "evaluation.sel_env_num",
     "test_env_num": "evaluation.test_env_num",
     "eval_test": "evaluation.eval_test",
@@ -484,7 +536,9 @@ _LEGACY_TO_STRUCTURED: dict[str, str] = {
 def load_config(args: argparse.Namespace) -> dict:
     """Load config with _base_ inheritance, then apply CLI overrides."""
     import warnings
-    from skillopt.config import load_config as _load, flatten_config, is_structured
+
+    from skillopt.config import flatten_config, is_structured
+    from skillopt.config import load_config as _load
 
     # F08: Warn when API keys are supplied on the CLI. Keep the replacement
     # guidance specific to each backend and, where applicable, each role.
@@ -509,6 +563,9 @@ def load_config(args: argparse.Namespace) -> dict:
         "optimizer_qwen_chat_api_key": "OPTIMIZER_QWEN_CHAT_API_KEY",
         "target_qwen_chat_api_key": "TARGET_QWEN_CHAT_API_KEY",
         "minimax_api_key": "MINIMAX_API_KEY",
+        "openai_compatible_api_key": "OPENAI_COMPATIBLE_API_KEY",
+        "optimizer_openai_compatible_api_key": "OPTIMIZER_OPENAI_COMPATIBLE_API_KEY",
+        "target_openai_compatible_api_key": "TARGET_OPENAI_COMPATIBLE_API_KEY",
     }
     for _cli_key, _guidance in _credential_guidance.items():
         if getattr(args, _cli_key, None):
@@ -688,61 +745,81 @@ def load_config(args: argparse.Namespace) -> dict:
 
     if flat.get("optimizer_backend") == "claude_chat":
         if (
-            str(flat.get("optimizer_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS
+            (not flat.get("optimizer_model") or str(flat.get("optimizer_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS)
             and not _has_model_override("model.optimizer", "optimizer_model")
         ):
             flat["optimizer_model"] = default_model_for_backend("claude_chat")
     if flat.get("optimizer_backend") == "claude_code_exec":
         if (
-            str(flat.get("optimizer_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS
+            (not flat.get("optimizer_model") or str(flat.get("optimizer_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS)
             and not _has_model_override("model.optimizer", "optimizer_model")
         ):
             flat["optimizer_model"] = default_model_for_backend("claude_code_exec")
     if flat.get("optimizer_backend") == "qwen_chat":
         if (
-            str(flat.get("optimizer_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS
+            (not flat.get("optimizer_model") or str(flat.get("optimizer_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS)
             and not _has_model_override("model.optimizer", "optimizer_model")
         ):
             flat["optimizer_model"] = default_model_for_backend("qwen_chat")
+    if flat.get("optimizer_backend") == "openai_compatible":
+        if (
+            (not flat.get("optimizer_model") or str(flat.get("optimizer_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS)
+            and not _has_model_override("model.optimizer", "optimizer_model")
+        ):
+            flat["optimizer_model"] = (
+                flat.get("optimizer_openai_compatible_model")
+                or flat.get("openai_compatible_model")
+                or default_model_for_backend("openai_compatible")
+            )
     if flat.get("target_backend") == "claude_chat":
         if (
-            str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS
+            (not flat.get("target_model") or str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS)
             and not _has_model_override("model.target", "target_model")
         ):
             flat["target_model"] = default_model_for_backend("claude_chat")
     if flat.get("target_backend") == "claude_code_exec":
         if (
-            str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS
+            (not flat.get("target_model") or str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS)
             and not _has_model_override("model.target", "target_model")
         ):
             flat["target_model"] = default_model_for_backend("claude_chat")
     if flat.get("target_backend") == "cursor_exec":
         if (
-            str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS
+            (not flat.get("target_model") or str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS)
             and not _has_model_override("model.target", "target_model")
         ):
             flat["target_model"] = default_model_for_backend("cursor_exec")
     if flat.get("target_backend") == "copilot_exec":
         if (
-            str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS
+            (not flat.get("target_model") or str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS)
             and not _has_model_override("model.target", "target_model")
         ):
             # Copilot CLI model IDs are independent of Azure deployment names.
             flat["target_model"] = ""
     if flat.get("target_backend") == "qwen_chat":
         if (
-            str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS
+            (not flat.get("target_model") or str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS)
             and not _has_model_override("model.target", "target_model")
         ):
             flat["target_model"] = default_model_for_backend("qwen_chat")
     if flat.get("target_backend") == "minimax_chat":
         if (
-            str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS
+            (not flat.get("target_model") or str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS)
             and not _has_model_override("model.target", "target_model")
         ):
             flat["target_model"] = (
                 flat.get("minimax_model")
                 or default_model_for_backend("minimax_chat")
+            )
+    if flat.get("target_backend") == "openai_compatible":
+        if (
+            (not flat.get("target_model") or str(flat.get("target_model", "") or "").strip() in _OPENAI_DEFAULT_MODEL_SENTINELS)
+            and not _has_model_override("model.target", "target_model")
+        ):
+            flat["target_model"] = (
+                flat.get("target_openai_compatible_model")
+                or flat.get("openai_compatible_model")
+                or default_model_for_backend("openai_compatible")
             )
 
     # Auto-generate output root
@@ -763,7 +840,7 @@ def main() -> None:
     cfg = load_config(args)
 
     print(f"\n{'='*60}")
-    print(f"  SkillOpt — Executive Strategy for Self-Evolving Agent Skills")
+    print("  SkillOpt — Executive Strategy for Self-Evolving Agent Skills")
     print(f"{'='*60}")
     print(f"  env:            {cfg.get('env')}")
     print(f"  optimizer_model:  {cfg.get('optimizer_model')}")
@@ -774,7 +851,7 @@ def main() -> None:
     print(f"  rewrite_effort: {cfg.get('rewrite_reasoning_effort') or 'off'}")
     print(f"  epochs:         {cfg.get('num_epochs')}")
     print(f"  train_size:     {cfg.get('train_size') or 'from dataset'}")
-    print(f"  steps/epoch:    auto")
+    print("  steps/epoch:    auto")
     print(f"  batch_size:     {cfg.get('batch_size')}")
     print(f"  edit_budget:    {cfg.get('edit_budget')}")
     print(f"  lr_scheduler:   {cfg.get('lr_scheduler', 'constant')}")

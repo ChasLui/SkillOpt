@@ -57,7 +57,7 @@ skillopt-eval --config <config.yaml> --skill <skill.md>
 |---|---|
 | `--config` | Path to YAML config file (required) |
 | `--skill` | Path to skill document to evaluate (required) |
-| `--split` | `train`, `valid_seen`, `valid_unseen`, or `all` (default) |
+| `--split` | `train`, `valid_seen`, `valid_unseen`, or `all` (default). With `all`, ALFWorld writes each split's `results.jsonl` to its own `train/`, `valid_seen/` and `valid_unseen/` folder under the output root; `eval_summary.json` covers all three |
 | `--cfg-options` | One or more `section.key=value` overrides |
 
 ### Examples
@@ -115,6 +115,30 @@ disabled. Read-only Ask-mode rollouts may explicitly disable it. Override the
 executable or sandbox through `model.cursor_exec_path` and
 `model.cursor_exec_sandbox`.
 
+To train or evaluate with the Claude Code CLI execution harness (`claude_code_exec`):
+
+```bash
+# Target-only rollout through Claude Code (optimizer defaults to configured chat backend):
+python scripts/train.py \
+  --config configs/searchqa/default.yaml \
+  --backend claude_code_exec
+
+# Explicitly drive both target and optimizer roles with Claude Code:
+python scripts/train.py \
+  --config configs/searchqa/default.yaml \
+  --cfg-options \
+    model.optimizer_backend=claude_code_exec \
+    model.target_backend=claude_code_exec
+```
+
+When `claude_code_exec` is selected as the target backend, SkillOpt streams SDK
+messages from the Claude Code process and parses text, tool calls, and tool
+results into structured trace steps (`claude_trace_steps.txt`). When
+`model.claude_trace_to_optimizer` is enabled (`true` by default), these trace
+steps are injected into the reflection prompt so the optimizer can inspect the
+agent's intermediate actions.
+
+
 ## SkillOpt-Sleep
 
 ```bash
@@ -123,8 +147,12 @@ skillopt-sleep <action> [options]
 python -m skillopt_sleep <action> [options]
 ```
 
-Actions are `run`, `dry-run`, `status`, `adopt`, `harvest`, `schedule`, and
-`unschedule`. Common options include:
+Actions are `run`, `dry-run`, `status`, `adopt`, `harvest`, `schedule`,
+`unschedule`, and `evalkit`. `evalkit` is also available as
+`python -m skillopt_sleep.evalkit` and compares two conditions on one fixed
+task manifest (McNemar + bootstrap CI). Exactly one of its `--b` comparison
+input or `--aa` identity-check flag is required. See `docs/sleep/evalkit.md`.
+Common options for the nightly actions include:
 
 | Argument | Description |
 |---|---|
@@ -390,8 +418,15 @@ a new harvest checkpoint; subsequent runs use that checkpoint rather than the
 initial lookback. Use `harvest` or `dry-run` to verify counts before the first
 stateful run.
 
+There is one checkpoint per project **and transcript source**, because each
+source reads a different store with its own timestamps. Feeding one project from
+several sources therefore keeps a separate window per source, and a run of one
+source does not advance another source's window.
+
 The managed `schedule` command persists the project, backend, time, and optional
-auto-adopt setting only. It does not copy source, Cursor paths, model, or target
+auto-adopt setting and, on Linux and macOS, the `PATH` it was run with (run
+`schedule` again after moving `claude`, `codex` or `node`; a `PATH` too long for
+the cron entry is left out). It does not copy source, Cursor paths, model, or target
 skill flags into the scheduled command. Put `transcript_source`, `cursor_home`,
 `cursor_path`, `model`, and `target_skill_path` in the user config before
 scheduling Cursor. Keep `target_skill_path` project-relative as
@@ -411,8 +446,8 @@ python -m skillopt_webui.app [--port PORT] [--share]
 | Argument | Default | Description |
 |---|---|---|
 | `--port` | 7860 | Port number |
-| `--host` | `0.0.0.0` | Server bind address |
+| `--host` | `127.0.0.1` | Server bind address |
 | `--share` | false | Create public Gradio link |
 
-The default host binds every network interface. Use `--host 127.0.0.1` when
-the dashboard should be reachable only from the local machine.
+The default host binds loopback only. Exposing the dashboard (`--host 0.0.0.0` or `--share`) requires
+`--auth-user`/`--auth-pass` (or `SKILLOPT_WEBUI_USER`/`SKILLOPT_WEBUI_PASS`).

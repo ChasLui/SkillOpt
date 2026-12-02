@@ -79,6 +79,20 @@ configured gate score (`hard`, `soft`, or `mixed`) is strictly higher than the
 current skill's score. With `evaluation.use_gate: false`, validation is still
 recorded but candidates are force-accepted.
 
+#### Why current and best are separate
+
+On the strictly gated path, the current and best skills are initialized to the
+same document and score. Every accepted candidate must beat the current score,
+which is also the best score, so both states advance together. Thus
+`current_skill == best_skill` remains an invariant for the procedure described
+by the paper; the nested "new best" check is redundant on that path.
+
+The implementation keeps separate current and best snapshots for optional
+extensions where they can diverge. Disabling the gate can force-accept a new
+current skill without replacing the validation-best snapshot, and an ungated
+slow update can likewise modify only the current skill. The final evaluation
+reports the validation-best snapshot separately from the last current skill.
+
 ## Epoch Boundary Mechanisms
 
 ### Slow Update
@@ -91,6 +105,17 @@ improved/regressed/persistent-fail/stable-success, then generates high-level
 `optimizer.slow_update_gate_with_selection`, that guidance is either checked on
 the selection split or applied unconditionally. Its purpose is to counter
 cross-epoch forgetting.
+
+The paper's numbers and the released `ckpt/` skills used the gated mode
+(`slow_update_gate_with_selection: true`): the guidance is a candidate that is
+scored on the selection split and accepted or rejected like a step edit. The
+current default (`false`) writes the guidance into the current skill without a
+gate, then measures that skill once on the selection split, so later step gates
+compare candidates against a score it actually achieved. That costs one
+selection rollout per epoch boundary (none when the exact skill text was
+already scored). The injection itself never replaces the validation-best
+skill; only the final-skill validation at the end of training (run when
+`evaluation.eval_test` is on) can promote the final skill.
 
 ### Meta Skill
 

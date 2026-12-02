@@ -12,7 +12,9 @@ Resolution order (later wins):
 from __future__ import annotations
 
 import json
+import locale
 import os
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
@@ -66,6 +68,7 @@ DEFAULTS: Dict[str, Any] = {
     "gate_metric": "mixed",       # hard | soft | mixed (mixed best for tiny holdouts)
     "gate_mixed_weight": 0.5,
     "gate_no_regression": False,    # reject any candidate that lowers a val-task score
+    "gate_edit_ablation": False,    # after all decisions, replay accepted trials minus each edit (report-only)
     "replay_mode": "mock",        # report label; fresh-worktree replay is not implemented
     # ── dream + recall (opt-in; defaults reproduce the prior single-shot loop) ─
     "dream_rollouts": 1,          # >1 => multi-rollout contrastive reflection per task
@@ -121,22 +124,26 @@ class SleepConfig:
         explicit = self.data.get("state_dir")
         if explicit:
             return explicit
-        ch = self.data.get("claude_home", CLAUDE_HOME)
-        if os.path.abspath(ch) != os.path.abspath(CLAUDE_HOME):
-            return os.path.join(os.path.dirname(os.path.abspath(ch)), ".skillopt-sleep")
+        ch = self._home_dir("claude_home")
+        if ch != os.path.abspath(CLAUDE_HOME):
+            return os.path.join(os.path.dirname(ch), ".skillopt-sleep")
         return HOME_STATE_DIR
 
     @property
     def state_path(self) -> str:
         return os.path.join(self.state_dir, "state.json")
 
+    def _home_dir(self, key: str) -> str:
+        # Config files are not shell-expanded, so "~/.claude" arrives verbatim.
+        return os.path.abspath(os.path.expanduser(str(self.data.get(key) or DEFAULTS[key])))
+
     @property
     def transcripts_dir(self) -> str:
-        return os.path.join(self.data["claude_home"], "projects")
+        return os.path.join(self._home_dir("claude_home"), "projects")
 
     @property
     def codex_archived_sessions_dir(self) -> str:
-        return os.path.join(self.data["codex_home"], "archived_sessions")
+        return os.path.join(self._home_dir("codex_home"), "archived_sessions")
 
     @property
     def pi_sessions_dir(self) -> str:
@@ -173,11 +180,11 @@ class SleepConfig:
 
     @property
     def history_path(self) -> str:
-        return os.path.join(self.data["claude_home"], "history.jsonl")
+        return os.path.join(self._home_dir("claude_home"), "history.jsonl")
 
     @property
     def skills_dir(self) -> str:
-        return os.path.join(self.data["claude_home"], "skills")
+        return os.path.join(self._home_dir("claude_home"), "skills")
 
     def managed_skill_path(self) -> str:
         target = self.data.get("target_skill_path") or ""
@@ -200,16 +207,35 @@ def _user_config_path() -> Optional[str]:
     return None
 
 
+class ConfigError(ValueError):
+    """An existing configuration could not be loaded safely."""
+
+
 def _load_file(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except UnicodeDecodeError:
+        # Older versions read using the process locale. Preserve that
+        # upgrade path without guessing unrelated encodings on a new machine.
+        encoding = locale.getencoding() if hasattr(locale, "getencoding") else locale.getpreferredencoding(False)
+        with open(path, encoding=encoding) as f:
+            text = f.read()
+        warnings.warn(
+            f"Sleep configuration {path!r} was read using the legacy {encoding} encoding; save it as UTF-8.",
+            UserWarning,
+            stacklevel=2,
+        )
     if path.endswith((".yaml", ".yml")):
-        try:
-            import yaml  # optional
-            with open(path) as f:
-                return yaml.safe_load(f) or {}
-        except Exception:
-            return {}
-    with open(path) as f:
-        return json.load(f)
+        import yaml  # optional
+        data = yaml.safe_load(text)
+    else:
+        data = json.loads(text)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("configuration must be a mapping")
+    return data
 
 
 def load_config(**overrides: Any) -> SleepConfig:
@@ -218,11 +244,14 @@ def load_config(**overrides: Any) -> SleepConfig:
     path = _user_config_path()
     if path:
         try:
-            file_data = _load_file(path) or {}
+            file_data = _load_file(path)
             user_keys.update(file_data.keys())
             data.update(file_data)
-        except Exception:
-            pass
+        except Exception as exc:
+            raise ConfigError(
+                f"Cannot load sleep configuration {path!r}. Check its format and permissions, "
+                "and save it as UTF-8 (or restore the original system locale). YAML requires PyYAML."
+            ) from exc
     for key, value in overrides.items():
         if value is not None:
             data[key] = value

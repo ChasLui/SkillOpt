@@ -14,13 +14,20 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
 
 from skillopt_sleep.backend import Backend, CursorBackendError
-from skillopt_sleep.consolidate import ConsolidationResult, consolidate
+from skillopt_sleep.consolidate import (
+    ConsolidationResult,
+    consolidate,
+    run_edit_ablations,
+)
 from skillopt_sleep.handoff_backend import PendingCalls
+from skillopt_sleep.staging import StagingError
 from skillopt_sleep.types import SkillGroupReport, TaskRecord
 
 CONSOLIDATED = "consolidated"
 SKIPPED = "skipped"
 FAILED = "failed"
+
+BUDGET_REACHED = "token budget for the night was reached"
 
 
 @dataclass
@@ -54,6 +61,7 @@ def consolidate_groups(
     *,
     consolidate_fn: Callable[..., ConsolidationResult] = consolidate,
     group_kwargs_fn: Optional[Callable[[SkillGroup], Dict[str, object]]] = None,
+    budget_exhausted: Optional[Callable[[], bool]] = None,
     **consolidate_kwargs: object,
 ) -> Dict[str, GroupConsolidation]:
     """Consolidate each group independently, in order, isolating failures.
@@ -68,7 +76,9 @@ def consolidate_groups(
 
     A group is ``skipped`` when it is unusable (blank name, or no tasks) and
     ``failed`` when its own consolidation raised; both leave every other
-    group's decision untouched.
+    group's decision untouched. When ``budget_exhausted`` returns True before a
+    usable group starts, that group is ``skipped`` too; a group that already
+    started finishes, and the predicate is passed on to ``consolidate_fn``.
 
     ``memory`` is the shared agent memory and is passed through read-only: group
     runs evolve skills only, so no group can rewrite another group's memory.
@@ -76,12 +86,30 @@ def consolidate_groups(
     its ordinary failures are isolated to that group. ``PendingCalls`` and
     ``CursorBackendError`` from either the factory or consolidator propagate as
     cycle-level pause/fail-closed control flow rather than becoming report rows.
+
+    With ``gate_edit_ablation`` on, no group's edit ablation runs before the
+    last group has decided, so its replays cannot use budget a later group
+    still needs. A caller with further budget-dependent work passes its own
+    ``edit_ablation_queue`` and runs it afterwards; otherwise the ablations run
+    here, after the loop. Either way a skipped or failed ablation never changes
+    a group's status or reason. Each group's name is passed to
+    ``consolidate_fn`` as ``skill_name``, so its ablation events can be told
+    apart from the other groups'.
     """
     # This wrapper's contract is stricter than consolidate(): shared memory is
     # always read-only.  Override a caller-supplied value instead of passing a
     # duplicate keyword (which would otherwise turn the group into a failure).
     consolidate_kwargs = dict(consolidate_kwargs)
     consolidate_kwargs["evolve_memory"] = False
+    if budget_exhausted is not None:
+        consolidate_kwargs["budget_exhausted"] = budget_exhausted
+    own_ablation_queue: Optional[List[Callable[[], bool]]] = None
+    if (
+        consolidate_kwargs.get("gate_edit_ablation")
+        and consolidate_kwargs.get("edit_ablation_queue") is None
+    ):
+        own_ablation_queue = []
+        consolidate_kwargs["edit_ablation_queue"] = own_ablation_queue
     out: Dict[str, GroupConsolidation] = {}
     for group in groups:
         name = (group.skill_name or "").strip()
@@ -101,8 +129,18 @@ def consolidate_groups(
                 name, SKIPPED, reason="no mined tasks for this skill"
             )
             continue
+        if budget_exhausted is not None and budget_exhausted():
+            out[name] = GroupConsolidation(
+                name, SKIPPED, reason=BUDGET_REACHED, n_tasks=len(group.tasks)
+            )
+            continue
         try:
             group_kwargs = dict(consolidate_kwargs)
+            if consolidate_kwargs.get("gate_edit_ablation"):
+                # Ablation events are logged once every group has decided, at
+                # the end of the evidence log; the name ties each one back to
+                # its group.
+                group_kwargs["skill_name"] = name
             if group_kwargs_fn is not None:
                 group_kwargs.update(group_kwargs_fn(group))
                 # A per-group factory cannot weaken the shared-memory invariant.
@@ -111,7 +149,7 @@ def consolidate_groups(
                 backend, list(group.tasks), group.skill, memory,
                 **group_kwargs,
             )
-        except (PendingCalls, CursorBackendError):
+        except (PendingCalls, CursorBackendError, StagingError):
             # These exceptions are cycle-level control flow, not isolated
             # evidence about one group. Swallowing them can advance/save an
             # incomplete handoff night or weaken Cursor's fail-closed path.
@@ -122,9 +160,25 @@ def consolidate_groups(
                 n_tasks=len(group.tasks),
             )
             continue
-        out[name] = GroupConsolidation(
-            name, CONSOLIDATED, result=result, n_tasks=len(group.tasks)
+        skipped_steps = getattr(result, "budget_skipped", None) or []
+        reason = (
+            f"{BUDGET_REACHED}; skipped {', '.join(skipped_steps)}"
+            if skipped_steps
+            else ""
         )
+        out[name] = GroupConsolidation(
+            name, CONSOLIDATED, result=result, reason=reason,
+            n_tasks=len(group.tasks),
+        )
+    if own_ablation_queue:
+        try:
+            run_edit_ablations(own_ablation_queue)
+        except (PendingCalls, CursorBackendError, StagingError):
+            raise
+        except Exception:
+            # Report-only work on groups that have already decided: a failed
+            # ablation replay must not discard their outcomes.
+            pass
     return out
 
 

@@ -21,7 +21,12 @@ from typing import List, Optional, Tuple
 from skillopt_sleep.backend import Backend, _extract_json
 from skillopt_sleep.gate import select_gate_score
 from skillopt_sleep.replay import replay_one
-from skillopt_sleep.types import EditRecord, ReplayResult, TaskRecord
+from skillopt_sleep.types import (
+    EditRecord,
+    ReplayResult,
+    TaskRecord,
+    attach_edit_provenance,
+)
 
 
 @dataclass
@@ -109,6 +114,7 @@ def contrastive_reflect(
     scores. The default remains hard-score selection for direct callers that do
     not provide gate settings.
     """
+    gate_metric = (gate_metric or "hard").strip().lower()
     informative: List[Tuple[float, RolloutSet, ReplayResult, ReplayResult, float, float]] = []
     for rs in rollout_sets:
         if len(rs.attempts) < 2:
@@ -127,6 +133,8 @@ def contrastive_reflect(
     if not informative:
         return []
 
+    from skillopt_sleep.backend import _optimizer_feedback
+
     blocks = []
     for _spread, rs, best, worst, best_score, worst_score in informative:
         blocks.append(
@@ -135,7 +143,7 @@ def contrastive_reflect(
             f"hard {best.hard:.3f}, soft {best.soft:.3f}): {best.response[:200]}\n"
             f"- BAD  attempt ({gate_metric} score {worst_score:.3f}; "
             f"hard {worst.hard:.3f}, soft {worst.soft:.3f}): {worst.response[:200]}\n"
-            f"  (bad failed: {worst.fail_reason[:100]})"
+            f"  (actionable feedback: {_optimizer_feedback(rs.task, worst)[:160]})"
         )
     # the output contract the proposed rules must not violate (same guardrail the
     # single-shot reflect uses — prevents harness-violating rules like "return VBA"
@@ -148,8 +156,9 @@ def contrastive_reflect(
         "others under the gate objective. Identify what the GOOD attempts did that "
         "the BAD ones did not, "
         f"and propose at most {edit_budget} SHORT, GENERAL, reusable rules for the "
-        f"{target} that would make the good behavior reliable every time. Quote "
-        "concrete thresholds/formats verbatim; do not paraphrase vaguely. "
+        f"{target} that would make the good behavior reliable every time. Be "
+        "concrete about public task requirements, but never quote, reconstruct, "
+        "or optimize for private verifier syntax such as regexes or check source. "
         "Every rule MUST obey the task output contract (if shown) — never propose "
         "a rule that changes the required output format/language or tells the agent "
         "to ask the user a question; such a rule scores ZERO.\n"
@@ -169,4 +178,8 @@ def contrastive_reflect(
                     content=str(e["content"]).strip(),
                     rationale=str(e.get("rationale", "")).strip(),
                 ))
-    return edits
+    # Only the informative sets that actually appeared in the reflection
+    # prompt are sources for these proposals.
+    return attach_edit_provenance(
+        edits, [rs.task for _, rs, _, _, _, _ in informative]
+    )

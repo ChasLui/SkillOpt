@@ -14,7 +14,9 @@ API call:
   * no_refusal               — the response is not a bare refusal/abstention
   * tool_called <name>       — a tool with <name> was invoked (needs a tool loop;
                                in single-shot replay we approximate via an
-                               explicit "TOOL_CALL: <name>" marker the agent emits)
+                               explicit "TOOL_CALL: <name>" marker the agent emits;
+                               once tool calls were measured, only the measured
+                               calls count -- see ``verified_tools``)
 
 Ops divide into two families, and the distinction is load-bearing:
 
@@ -91,7 +93,9 @@ def _is_refusal(response: str) -> bool:
     # numbered items (1. / 1)), emphasis and headings -- BEFORE bounding the
     # head, so a refusal cannot hide behind >160 marker characters.
     content = re.sub(r"^(?:[>\-*_#\s]|\d+[.)])+", "", text)
-    head = content[:160].lower()
+    # Fold typographic apostrophes (U+2018/U+2019) to "'" so "I can’t" matches
+    # the "i can't" prefix; models often emit the curly form.
+    head = content[:160].lower().replace("\u2019", "'").replace("\u2018", "'")
     if not any(head.startswith(p) for p in _REFUSAL_PREFIXES):
         return False
     # A long response that opens with an abstention still did the work of
@@ -100,12 +104,16 @@ def _is_refusal(response: str) -> bool:
 
 
 def _check(op: str, arg: Any, response: str,
-           tools_called: List[str]) -> Tuple[bool, str]:
+           tools_called: List[str], verified_tools: bool = False) -> Tuple[bool, str]:
     """Evaluate one check.
 
     Returns ``(passed, problem)``. ``problem`` is non-empty only when the check
     itself is malformed (e.g. an unparseable regex) rather than simply unmet —
     the two need opposite fixes, so they must not look alike in the rationale.
+
+    ``verified_tools`` means ``tools_called`` was measured by a tool route, so
+    a ``TOOL_CALL:`` marker in the response text is a self-report, not
+    evidence, and must not satisfy ``tool_called``.
     """
     r = response or ""
     if op == "section_present":
@@ -120,10 +128,17 @@ def _check(op: str, arg: Any, response: str,
             # rollout forever and read exactly like a model that never
             # complies. Surface it instead of hiding it behind a False.
             return False, f"invalid regex ({exc})"
-    if op == "max_chars":
-        return len(r) <= int(arg), ""
-    if op == "min_chars":
-        return len(r) >= int(arg), ""
+    if op in ("max_chars", "min_chars"):
+        # Same parser and limits as validate_checks(): a bound it rejects can
+        # reach scoring from an unvalidated import, and int() would raise on
+        # it or silently truncate it. Fail closed and say so, as for a regex.
+        try:
+            bound = char_bound(arg)
+        except (OverflowError, TypeError, ValueError):
+            bound = -1
+        if bound < 0:
+            return False, f"invalid char bound ({arg!r})"
+        return (len(r) <= bound if op == "max_chars" else len(r) >= bound), ""
     if op == "contains":
         return str(arg).lower() in r.lower(), ""
     if op == "not_contains":
@@ -134,6 +149,8 @@ def _check(op: str, arg: Any, response: str,
         name = str(arg).lower()
         if any(name == t.lower() for t in tools_called):
             return True, ""
+        if verified_tools:
+            return False, ""
         # single-shot approximation: the agent emits an explicit marker
         return bool(re.search(r"(?i)\btool_call\s*:\s*%s\b" % re.escape(name), r)), ""
     # unknown op: do not block
@@ -250,20 +267,82 @@ def validate_checks(judge: Any) -> Tuple[List[str], List[str]]:
     return errors, warnings
 
 
-def score_rule_judge(
+def _semantic_failure(check: Dict[str, Any], problem: str = "") -> str:
+    """Describe an unmet check without exposing its implementation syntax.
+
+    Rule-judge details are evidence, not instructions for the optimizer. In
+    particular, copying a regex into reflection lets an evolving skill learn
+    the verifier rather than the intended behavior. An operator-supplied
+    plain-language description is the strongest signal; conservative built-in
+    descriptions are used for legacy checks that do not carry one.
+    """
+    if problem:
+        return (
+            "The evaluator configuration is invalid; do not change the skill "
+            "based on this result."
+        )
+
+    op = str(check.get("op", ""))
+    arg = check.get("arg")
+    description = check.get("description")
+    if isinstance(description, str) and description.strip():
+        cleaned = description.strip()
+        # A generated or hand-authored description may accidentally copy the
+        # regex it is meant to explain. Fail closed instead of laundering the
+        # verifier implementation into the optimizer channel.
+        if op != "regex" or not isinstance(arg, str) or arg not in cleaned:
+            return cleaned
+
+    if op == "max_chars":
+        return f"Keep the entire response at or below {arg} characters."
+    if op == "min_chars":
+        return f"Provide at least {arg} characters of substantive response."
+    if op == "section_present":
+        return f"Include a section or heading titled {arg!r}."
+    if op == "section_contains":
+        return f"Include {arg!r} in an ATX markdown heading."
+    if op == "contains":
+        return f"The response must include the required concept or phrase {arg!r}."
+    if op == "not_contains":
+        return f"The response included prohibited content related to {arg!r}."
+    if op == "no_refusal":
+        return "Complete the task instead of refusing it."
+    if op == "tool_called":
+        return f"Actually call the {arg!r} tool while completing the task."
+    if op == "regex":
+        return "The response did not satisfy a private content or format requirement."
+    return "The response did not satisfy one of the task requirements."
+
+
+def score_rule_judge_with_feedback(
     judge: Dict[str, Any],
     response: str,
     tools_called: List[str] | None = None,
-) -> Tuple[float, float, str]:
-    """Return (hard, soft, rationale) for a gbrain-style rule judge."""
+    *,
+    verified_tools: bool = False,
+) -> Tuple[float, float, str, str]:
+    """Return scores, audit rationale, and optimizer-safe feedback.
+
+    Pass ``verified_tools=True`` when ``tools_called`` came from a tool route
+    (``attempt_with_tools``); the response's own ``TOOL_CALL:`` markers are
+    then ignored for ``tool_called`` checks.
+    """
     checks = (judge or {}).get("checks", []) or []
     if not checks:
-        return 0.0, 0.0, "no checks"
+        return (
+            0.0,
+            0.0,
+            "no checks",
+            "The evaluator has no checks; do not change the skill based on this result.",
+        )
     tools_called = tools_called or []
     passed = 0
     failed_desc: List[str] = []
+    semantic_failures: List[str] = []
     for c in checks:
-        ok, problem = _check(c.get("op", ""), c.get("arg"), response, tools_called)
+        ok, problem = _check(
+            c.get("op", ""), c.get("arg"), response, tools_called, verified_tools
+        )
         if ok:
             passed += 1
         else:
@@ -271,7 +350,23 @@ def score_rule_judge(
             if problem:
                 desc += f" [{problem}]"
             failed_desc.append(desc)
+            semantic_failures.append(_semantic_failure(c, problem))
     soft = passed / len(checks)
     hard = 1.0 if passed == len(checks) else 0.0
     rationale = "all checks passed" if hard else "failed: " + ", ".join(failed_desc)
+    feedback = " ".join(dict.fromkeys(semantic_failures))
+    return hard, soft, rationale, feedback
+
+
+def score_rule_judge(
+    judge: Dict[str, Any],
+    response: str,
+    tools_called: List[str] | None = None,
+    *,
+    verified_tools: bool = False,
+) -> Tuple[float, float, str]:
+    """Return the backward-compatible (hard, soft, rationale) tuple."""
+    hard, soft, rationale, _feedback = score_rule_judge_with_feedback(
+        judge, response, tools_called, verified_tools=verified_tools
+    )
     return hard, soft, rationale
